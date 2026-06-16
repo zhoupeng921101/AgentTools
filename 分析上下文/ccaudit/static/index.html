@@ -1,0 +1,810 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ccaudit — 上下文审计</title>
+<style>
+  :root{
+    --bg:#0e1016; --panel:#161922; --panel2:#1b1f2b; --line:#262c3b;
+    --ink:#c9d1e0; --dim:#7b859b; --faint:#4d566b; --accent:#6ea8fe;
+    /* source-coded hues: color == provenance */
+    --user:#e0a458; --assistant:#46c8b0; --thinking:#9a7fd1; --tool_call:#5b9bd5;
+    --result_local:#5fb47f; --result_untrusted:#e0655a; --compaction:#d9b54a;
+    --system:#7a8290; --alert:#e0655a; --unattributed:#d06bd0;
+    --system_prompt:#7e8cd6; --tool_schema:#bf8f5a; --injected:#d06bd0;
+    --mono:ui-monospace,"SF Mono","SFMono-Regular",Menlo,Consolas,monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",Inter,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{background:var(--bg);color:var(--ink);font-family:var(--sans);
+    font-size:14px;line-height:1.5;display:flex;height:100vh;overflow:hidden}
+  a{color:var(--accent)}
+  ::selection{background:#2a3550}
+  .eyebrow{font-family:var(--mono);font-size:10px;letter-spacing:.18em;
+    text-transform:uppercase;color:var(--dim)}
+  .mono{font-family:var(--mono)}
+
+  /* ---- sidebar ---- */
+  aside{width:300px;flex:0 0 300px;background:var(--panel);border-right:1px solid var(--line);
+    display:flex;flex-direction:column;min-height:0}
+  .brand{padding:16px 18px 12px;border-bottom:1px solid var(--line)}
+  .brand h1{margin:0;font-family:var(--mono);font-size:15px;letter-spacing:.04em;
+    font-weight:600}
+  .brand h1 b{color:var(--accent);font-weight:600}
+  .brand .sub{font-size:11px;color:var(--dim);margin-top:3px}
+  .sessions{overflow:auto;flex:1;padding:6px 0}
+  .pgroup{padding:10px 18px 4px}
+  .pgroup .ppath{font-family:var(--mono);font-size:11px;color:var(--dim);
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .scard{margin:2px 8px;padding:9px 10px;border-radius:7px;cursor:pointer;
+    border:1px solid transparent}
+  .scard:hover{background:var(--panel2)}
+  .scard.active{background:#202a40;border-color:#33415f}
+  .scard .t{font-size:13px;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;
+    -webkit-box-orient:vertical;overflow:hidden}
+  .scard .sp{font-family:var(--mono);font-size:10px;color:var(--faint);margin-top:3px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .scard .m{display:flex;gap:8px;margin-top:5px;font-family:var(--mono);
+    font-size:10px;color:var(--faint);align-items:center}
+  .tag{font-family:var(--mono);font-size:9px;padding:1px 5px;border-radius:4px;
+    background:#2a3550;color:#9db4e0}
+  .tag.sub{background:#3a2c44;color:#caa0d8}
+  .tag.prx{background:#16323a;color:#7fd0d8}
+  .tag.hk{background:#1f2a16;color:#a9d488}
+
+  /* ---- main ---- */
+  main{flex:1;min-width:0;display:flex;flex-direction:column;min-height:0}
+  .topbar{padding:16px 24px 0;border-bottom:1px solid var(--line);background:var(--panel)}
+  .hwrap{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;flex-wrap:wrap}
+  .hwrap h2{margin:2px 0 2px;font-size:18px;font-weight:600}
+  .hid{font-family:var(--mono);font-size:11px;color:var(--dim)}
+  .stats{display:flex;gap:22px;flex-wrap:wrap;margin:4px 0 0}
+  .stat{display:flex;flex-direction:column}
+  .stat .v{font-family:var(--mono);font-size:18px;font-weight:600;line-height:1.1}
+  .stat .l{font-family:var(--mono);font-size:9px;letter-spacing:.12em;
+    text-transform:uppercase;color:var(--dim);margin-top:3px}
+  .stat.warn .v{color:var(--alert)}
+  .tabs{display:flex;gap:2px;margin-top:14px}
+  .tab{font-family:var(--mono);font-size:12px;letter-spacing:.03em;padding:9px 15px;
+    border:none;background:none;color:var(--dim);cursor:pointer;border-bottom:2px solid transparent}
+  .tab:hover{color:var(--ink)}
+  .tab.active{color:var(--ink);border-bottom-color:var(--accent)}
+  .tab:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;border-radius:3px}
+
+  .view{flex:1;overflow:auto;padding:22px 24px 60px}
+  /* 时序页：整页可滚，段表固定高度且内部独立滚动 */
+  .view.tl{display:flex;flex-direction:column;overflow:auto;padding-bottom:24px}
+  .view.tl > .banner, .view.tl > .card{flex:0 0 auto}
+  .view.tl > .segcard{flex:0 0 auto;min-height:0;display:flex;flex-direction:column;margin-bottom:0}
+  .segcard > h3, .segcard > .cap, .segcard > .filters{flex:0 0 auto}
+  .segcard > .segscroll{flex:0 0 auto;height:60vh;min-height:0;overflow:auto;margin:0 -18px -16px;padding:0 18px}
+  .empty{height:100%;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;color:var(--dim);text-align:center;gap:8px}
+  .empty .big{font-family:var(--mono);font-size:13px;letter-spacing:.05em}
+
+  .banner{display:flex;gap:10px;align-items:flex-start;background:#1a1d12;
+    border:1px solid #3a3a1c;border-radius:8px;padding:10px 13px;margin-bottom:20px;
+    font-size:12.5px;color:#cdc89b}
+  .banner b{color:#e6dfae}
+  .banner.ok{background:#0f1a14;border-color:#1f4030;color:#9bcdb0}
+  .banner.ok b{color:#bfe6cf}
+  .banner .dot{color:var(--compaction);font-family:var(--mono)}
+  .banner .bclose{margin-left:auto;align-self:flex-start;background:none;border:none;
+    color:inherit;opacity:.55;font-size:16px;line-height:1;cursor:pointer;padding:0 2px;flex:0 0 auto}
+  .banner .bclose:hover{opacity:1}
+
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+    padding:16px 18px;margin-bottom:18px}
+  .card h3{margin:0 0 2px;font-size:13px;font-weight:600}
+  .card .cap{font-size:11px;color:var(--dim);margin-bottom:12px}
+  .grid2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px}
+  @media(max-width:880px){.grid2{grid-template-columns:1fr}}
+
+  svg{display:block;width:100%;overflow:visible}
+  .axis{stroke:var(--line)} .gl{stroke:var(--line);stroke-dasharray:2 4}
+  .axlbl{fill:var(--faint);font-family:var(--mono);font-size:9px}
+
+  /* legend */
+  .legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:8px}
+  .lg{display:flex;align-items:center;gap:7px;font-size:12px}
+  .sw{width:11px;height:11px;border-radius:3px;flex:0 0 auto}
+  .lg .n{font-family:var(--mono);font-size:11px;color:var(--dim);margin-left:auto}
+
+  /* event stream */
+  .ev{display:flex;gap:0;border-left:2px solid var(--line);position:relative}
+  .ev .rail{width:2px;margin-left:-2px;flex:0 0 2px}
+  .erow{display:flex;gap:12px;align-items:center;padding:7px 10px 7px 16px;
+    border-radius:6px;cursor:pointer;width:100%}
+  .erow:hover{background:var(--panel2)}
+  .erow.untrusted{background:#231413}
+  .erow.untrusted:hover{background:#2c1815}
+  .eseq{font-family:var(--mono);font-size:10px;color:var(--faint);width:26px;flex:0 0 26px}
+  .etime{font-family:var(--mono);font-size:10px;color:var(--dim);width:62px;flex:0 0 62px}
+  .chip{font-family:var(--mono);font-size:10px;padding:2px 7px;border-radius:5px;
+    flex:0 0 auto;white-space:nowrap}
+  .elabel{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+  .etok{font-family:var(--mono);font-size:11px;color:var(--dim);flex:0 0 auto}
+  .tbar{height:6px;border-radius:3px;flex:0 0 70px;background:#222838;overflow:hidden}
+  .tbar i{display:block;height:100%}
+  .flag{font-family:var(--mono);font-size:9px;padding:1px 5px;border-radius:4px;flex:0 0 auto}
+  .flag.untrusted{background:#3a1c19;color:#f0a89e;border:1px solid #5e2a24}
+  .flag.large{background:#2a2640;color:#bcaef0}
+  .flag.error{background:#3a1c19;color:#f0a89e}
+  .flag.compaction{background:#332c12;color:#e6cf7e}
+  .preview{display:none;font-family:var(--mono);font-size:11px;color:var(--dim);
+    white-space:pre-wrap;word-break:break-word;padding:2px 10px 12px 54px;line-height:1.5}
+  .preview.show{display:block}
+
+  /* table */
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th{text-align:left;font-family:var(--mono);font-size:10px;letter-spacing:.08em;
+    text-transform:uppercase;color:var(--dim);padding:8px 10px;border-bottom:1px solid var(--line);
+    cursor:pointer;user-select:none;white-space:nowrap;
+    position:sticky;top:0;background:var(--panel);z-index:2}
+  th:hover{color:var(--ink)}
+  td{padding:7px 10px;border-bottom:1px solid #1d2230;vertical-align:top}
+  tr.untrusted td{background:#1f1311}
+  .filters{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+  .fbtn{font-family:var(--mono);font-size:11px;padding:5px 11px;border-radius:6px;
+    border:1px solid var(--line);background:none;color:var(--dim);cursor:pointer}
+  .fbtn.on{background:#202a40;color:var(--ink);border-color:#33415f}
+  td.num{font-family:var(--mono);text-align:right;color:var(--dim)}
+  .tprev{font-family:var(--mono);font-size:11px;color:var(--faint);max-width:340px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  tr.seg{cursor:pointer}
+  tr.seg:hover td{background:#1b2233}
+  /* 从占用图定位过来时短暂高亮该行 */
+  @keyframes segflash{0%{background:#33508a}60%{background:#26375a}100%{background:transparent}}
+  tr.seg-hit td{animation:segflash 1.6s ease-out}
+
+  /* 右侧详情抽屉 */
+  .drawer-mask{position:fixed;inset:0;background:rgba(0,0,0,.45);opacity:0;
+    pointer-events:none;transition:opacity .18s;z-index:50}
+  .drawer-mask.open{opacity:1;pointer-events:auto}
+  .drawer{position:fixed;top:0;right:0;height:100vh;width:min(640px,92vw);
+    background:var(--panel);border-left:1px solid var(--line);
+    box-shadow:-14px 0 30px -14px rgba(0,0,0,.85);transform:translateX(100%);
+    transition:transform .2s ease;z-index:51;display:flex;flex-direction:column;min-height:0}
+  .drawer.open{transform:none}
+  .drawer .dh{display:flex;align-items:flex-start;gap:10px;padding:15px 18px;
+    border-bottom:1px solid var(--line)}
+  .drawer .dh h3{margin:0;font-size:14px;font-weight:600;flex:1;min-width:0;
+    word-break:break-word;line-height:1.4}
+  .drawer .dclose{background:none;border:none;color:var(--dim);font-size:22px;
+    line-height:1;cursor:pointer;padding:0 2px;flex:0 0 auto}
+  .drawer .dclose:hover{color:var(--ink)}
+  .drawer .dmeta{display:flex;flex-wrap:wrap;gap:6px;padding:11px 18px 0}
+  .drawer .dbody{flex:1;overflow:auto;padding:13px 18px 30px;min-height:0}
+  .drawer .dbody pre{white-space:pre-wrap;word-break:break-word;font-family:var(--mono);
+    font-size:12px;line-height:1.6;margin:0;color:var(--ink)}
+  .drawer .dfoot{color:var(--dim);font-size:11px;margin-top:10px}
+
+  /* graph */
+  #graph text{font-family:var(--mono);fill:var(--ink)}
+  .node rect{rx:6}
+  .gnode-label{font-size:10px}
+  .gcol-label{fill:var(--faint);font-family:var(--mono);font-size:9px;letter-spacing:.1em;
+    text-transform:uppercase}
+  .ghint{font-size:11px;color:var(--dim);margin-bottom:10px}
+  @media (prefers-reduced-motion: no-preference){
+    .scard,.erow,.tab{transition:background .12s,color .12s,border-color .12s}
+  }
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand">
+    <h1>cc<b>audit</b></h1>
+    <div class="sub">Claude Code 上下文审计 · 来源与信任</div>
+  </div>
+  <div class="sessions" id="sessions"><div class="empty" style="padding:30px"><span class="dim">加载中…</span></div></div>
+</aside>
+
+<main>
+  <div id="top"></div>
+  <div class="view" id="view">
+    <div class="empty">
+      <div class="big">请选择会话</div>
+      <div>在左侧选择一个会话，实时读取并审计它的上下文。</div>
+    </div>
+  </div>
+</main>
+
+<script>
+const COLORS = {
+  user_prompt:'--user', assistant_text:'--assistant', thinking:'--thinking',
+  tool_call:'--tool_call', tool_result_local:'--result_local',
+  tool_result_untrusted:'--result_untrusted', compaction_summary:'--compaction',
+  system_meta:'--system', system_prompt:'--system_prompt',
+  tool_schema:'--tool_schema', injected_instructions:'--injected'
+};
+const LABELS = {
+  user_prompt:'用户', assistant_text:'助手', thinking:'思考',
+  tool_call:'工具调用', tool_result_local:'结果·本地',
+  tool_result_untrusted:'结果·不可信', compaction_summary:'压缩摘要',
+  system_meta:'系统', system_prompt:'系统提示',
+  tool_schema:'工具 schema', injected_instructions:'注入'
+};
+// 仅用于显示的标签映射；CSS class 与筛选逻辑仍用原始英文取值。
+const FLAG_LABELS = { untrusted:'不可信', large:'过大', error:'报错', compaction:'压缩',
+  'untrusted-source':'不可信来源', injected:'注入' };
+const TRUST_LABELS = { trusted:'可信', local:'本地', untrusted:'不可信', model:'模型',
+  system:'系统', definition:'定义', unknown:'未知' };
+const flagLab = f => FLAG_LABELS[f]||f;
+const trustLab = t => TRUST_LABELS[t]||t;
+const cssvar = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const col = st => cssvar(COLORS[st] || '--system');
+const $ = (s,r=document)=>r.querySelector(s);
+const el = (t,c,txt)=>{const e=document.createElement(t);if(c)e.className=c;if(txt!=null)e.textContent=txt;return e;};
+const fmt = n => n>=1e6?(n/1e6).toFixed(1).replace(/\.0$/,'')+'M':n>=1e4?(n/1e3).toFixed(0)+'k':n>=1e3?(n/1e3).toFixed(1)+'k':String(n);
+// 坐标轴刻度：按该轴最大值选定统一单位（无 / k / M），所有刻度共用同一单位，
+// 避免「1.2M」和「900k」混排。返回一个把刻度值格式化成该单位的函数。
+function axisFmt(max){
+  const u = max>=1e6?{d:1e6,s:'M'} : max>=1e3?{d:1e3,s:'k'} : {d:1,s:''};
+  return val=>{
+    if(u.d===1) return String(Math.round(val));
+    const x=val/u.d;
+    return (Math.abs(x-Math.round(x))<0.05 ? String(Math.round(x)) : x.toFixed(1)) + u.s;
+  };
+}
+const hhmm = iso => { if(!iso) return ''; const d=new Date(iso); return d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}); };
+const rel = m => { const s=(Date.now()/1000)-m; if(s<3600)return Math.round(s/60)+' 分钟前'; if(s<86400)return Math.round(s/3600)+' 小时前'; return Math.round(s/86400)+' 天前'; };
+const SVGNS='http://www.w3.org/2000/svg';
+function svg(tag,attrs){const e=document.createElementNS(SVGNS,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);return e;}
+
+let STATE = {sessions:[], current:null, audit:null, tab:'timeline', tableSort:{k:'seq',dir:1}, tableFilter:'all', occView:null};
+
+async function loadSessions(){
+  if(location.protocol==='file:'){
+    $('#sessions').innerHTML='';
+    $('#view').innerHTML='<div class="empty" style="max-width:520px;margin:auto">'
+      +'<div class="big">请先启动服务</div>'
+      +'<div style="font-size:13px;line-height:1.7">本仪表盘需要本地 ccaudit 服务——直接打开文件无法运行。<br><br>'
+      +'在 <span class="mono">ccaudit</span> 文件夹里打开终端并运行：<br>'
+      +'<span class="mono" style="color:var(--accent)">python server.py --demo</span><br><br>'
+      +'然后在浏览器打开它打印出的地址（<span class="mono">http://127.0.0.1:7842/</span>）。</div></div>';
+    return;
+  }
+  const r = await fetch('/api/sessions'); const d = await r.json();
+  const box = $('#sessions'); box.innerHTML='';
+  if(d.error){ box.appendChild(el('div','empty',d.error)); return; }
+  STATE.sessions = d.sessions;
+  if(!d.sessions.length){
+    const e=el('div','empty'); e.style.padding='30px';
+    e.innerHTML='<div class="big">没有会话</div><div style="font-size:12px">未在以下目录找到内容<br><span class="mono">'+d.projects_dir+'</span><br>用 <span class="mono">--demo</span> 启动服务可试用样例数据。</div>';
+    box.appendChild(e); return;
+  }
+  // 拉平成单一列表，按时间（mtime）倒序——不再按项目分组；每张卡片标注所属项目
+  const list=d.sessions.slice().sort((a,b)=>(b.mtime||0)-(a.mtime||0));
+  list.forEach(s=>{
+    const c=el('div','scard'); c.dataset.id=s.id; c.dataset.source=s.source||'transcript';
+    c.appendChild(el('div','t',s.title));
+    const projName=(s.project_path||'').split(/[\\/]/).filter(Boolean).pop()||s.project_path||'';
+    const pl=el('div','sp',projName); pl.title=s.project_path||''; c.appendChild(pl);
+    const m=el('div','m');
+    m.appendChild(el('span',null,rel(s.mtime)));
+    if(s.source==='proxy'){
+      m.appendChild(el('span',null,'· '+(s.api_calls||0)+' 次 API 调用'));
+      m.appendChild(el('span','tag prx','代理'));
+    } else {
+      m.appendChild(el('span',null,'· '+(s.size/1024).toFixed(0)+'kb'));
+      if(s.git_branch){ m.appendChild(el('span','tag',s.git_branch)); }
+      if(s.is_subagent){ m.appendChild(el('span','tag sub','子代理')); }
+      if(s.has_hooks){ m.appendChild(el('span','tag hk','钩子')); }
+    }
+    m.appendChild(el('span',null,s.id.slice(0,8)));
+    c.appendChild(m);
+    c.onclick=()=>selectSession(s.id, s.source||'transcript');
+    box.appendChild(c);
+  });
+}
+
+async function selectSession(id, source){
+  STATE.current=id; STATE.currentSource=source||'transcript'; STATE.occView=null;
+  document.querySelectorAll('.scard').forEach(c=>c.classList.toggle('active',c.dataset.id===id && (c.dataset.source||'transcript')===STATE.currentSource));
+  $('#view').innerHTML='<div class="empty"><span class="dim">正在读取并解析'+(STATE.currentSource==='proxy'?'捕获的负载':'对话记录')+'…</span></div>';
+  const r=await fetch('/api/session?id='+encodeURIComponent(id)+'&source='+encodeURIComponent(STATE.currentSource)); const a=await r.json();
+  if(a.error){ $('#view').innerHTML='<div class="empty">'+a.error+'</div>'; return; }
+  STATE.audit=a; renderTop(); render();
+}
+
+function renderTop(){
+  const a=STATE.audit, s=a.session, st=a.stats;
+  const isProxy=s.source==='proxy';
+  const top=$('#top'); top.innerHTML='';
+  const bar=el('div','topbar');
+  const hw=el('div','hwrap');
+  const left=el('div');
+  left.appendChild(el('div','eyebrow', isProxy?'会话 · 代理捕获(全量负载)':'会话 · 对话记录(transcript)'));
+  left.appendChild(el('h2',null,(STATE.sessions.find(x=>x.id===STATE.current)||{}).title||'会话'));
+  const tail = isProxy ? ((s.num_api_calls||0)+' 次 API 调用') : (s.gitBranch||'无分支');
+  left.appendChild(el('div','hid',s.id+'  ·  '+(s.model||'?')+'  ·  '+tail));
+  hw.appendChild(left);
+  const stats=el('div','stats');
+  const mk=(v,l,warn)=>{const d=el('div','stat'+(warn?' warn':''));d.appendChild(el('div','v',v));d.appendChild(el('div','l',l));return d;};
+  stats.appendChild(mk(fmt(st.peak_context_tokens),'峰值上下文'));
+  stats.appendChild(mk(String(isProxy?(st.num_turns||0):st.num_turns), isProxy?'API 调用':'轮次'));
+  if(isProxy){
+    stats.appendChild(mk(fmt(st.system_prompt_tokens||0),'系统提示'));
+    stats.appendChild(mk(fmt(st.tool_schema_tokens||0),'工具 schema'));
+  }
+  stats.appendChild(mk(String(st.tool_calls),'工具调用'));
+  stats.appendChild(mk(st.untrusted_pct+'%', '不可信', st.untrusted_pct>0));
+  if(!isProxy) stats.appendChild(mk(String(st.compactions),'压缩次数'));
+  hw.appendChild(stats); bar.appendChild(hw);
+  const tabs=el('div','tabs');
+  [['timeline','时序 timeline'],['composition','结果 composition'],['graph','关系 graph'],['hooks','溯源 hooks']].forEach(([k,lab])=>{
+    const has = (k==='hooks') && a.provenance && a.provenance.length;
+    const b=el('button','tab'+(STATE.tab===k?' active':''), lab + (has?' ✓':''));
+    b.onclick=()=>{STATE.tab=k;renderTop();render();}; tabs.appendChild(b);
+  });
+  bar.appendChild(tabs); top.appendChild(bar);
+}
+
+function render(){
+  const v=$('#view'); v.innerHTML=''; v.scrollTop=0;
+  // 时序页用 flex 纵向布局：顶部固定、段表内部独立滚动；其他页保持整页滚动。
+  v.classList.toggle('tl', STATE.tab==='timeline');
+  if(!STATE.audit) return;
+  ({timeline:renderTimeline, composition:renderComposition, graph:renderGraph, hooks:renderHooks})[STATE.tab](v);
+}
+
+function coverageBanner(){
+  if(localStorage.getItem('ccaudit_hide_coverage')==='1') return null;  // 已关闭则不再显示
+  const c=STATE.audit.coverage;
+  const full=(c.missing||[]).length===0;
+  const b=el('div','banner'+(full?' ok':''));
+  b.innerHTML='<span class="dot">'+(full?'◉':'◑')+'</span><div><b>'+(full?'已捕获全量负载。':'仅覆盖对话侧。')+'</b> '+c.note+'</div>';
+  const close=el('button','bclose','×'); close.title='关闭（不再显示）';
+  close.onclick=()=>{ try{localStorage.setItem('ccaudit_hide_coverage','1');}catch(_){} b.remove(); };
+  b.appendChild(close);
+  return b;
+}
+
+/* ---------------- TIMELINE (时序图) ---------------- */
+function renderTimeline(v){
+  const cb=coverageBanner(); if(cb) v.appendChild(cb);
+  // occupancy strip = real context size per turn
+  const occ=el('div','card');
+  occ.appendChild(el('h3',null,'上下文占用'));
+  occ.appendChild(el('div','cap','每个助手轮次的真实上下文大小（message.usage）。点的颜色＝该轮主要内容类型（红＝不可信）。单击某轮即定位到下方对应的上下文段；滚轮缩放、拖拽平移、双击复位；阴影＝缓存读取的前缀，竖虚线＝压缩。'));
+  const holder=el('div'); holder.style.cssText='cursor:grab;touch-action:none';
+  occ.appendChild(holder);
+  paintOccupancy(holder);
+  bindOccupancy(holder);
+  v.appendChild(occ);
+  // 上下文段：原事件流位置改为可排序 / 可筛选的段表（复用 renderTable）
+  renderTable(v);
+}
+
+// 每个轮次点的颜色 = 该轮窗口内主要内容类型（不可信优先标红）；按 audit 缓存。
+function turnTypeColors(){
+  const a=STATE.audit;
+  if(a._turnColors) return a._turnColors;
+  const turns=a.turns, tt=turns.map(t=>t.ts);
+  const buckets=turns.map(()=>({}));
+  a.events.forEach(e=>{
+    if(e.source_type==='compaction_summary') return;
+    let idx=-1;
+    if(e.ts){ idx=tt.findIndex(ts=>ts && ts>=e.ts); if(idx<0) idx=turns.length-1; }
+    if(idx<0) return;
+    const b=buckets[idx]; b[e.source_type]=(b[e.source_type]||0)+(e.tokens||0)+1;
+  });
+  a._turnColors=buckets.map(b=>{
+    const keys=Object.keys(b);
+    if(!keys.length) return cssvar('--tool_call');
+    if(b.tool_result_untrusted) return cssvar('--result_untrusted');
+    let best=keys[0]; keys.forEach(k=>{ if(b[k]>b[best]) best=k; });
+    return col(best);
+  });
+  return a._turnColors;
+}
+
+// 每个轮次 → 该轮窗口内第一段（最小 seq）的映射，用同样的分桶逻辑保证与点的颜色一致。
+// 没有自有事件的轮次用就近的轮次兜底，保证任何点都能定位到一行。
+function turnSeqIndex(){
+  const a=STATE.audit;
+  if(a._turnSeq) return a._turnSeq;
+  const turns=a.turns, tt=turns.map(t=>t.ts), first=turns.map(()=>null);
+  a.events.forEach(e=>{
+    if(e.source_type==='compaction_summary') return;
+    let idx=-1;
+    if(e.ts){ idx=tt.findIndex(ts=>ts && ts>=e.ts); if(idx<0) idx=turns.length-1; }
+    if(idx<0) return;
+    if(first[idx]==null) first[idx]=e.seq;
+  });
+  for(let i=1;i<first.length;i++) if(first[i]==null) first[i]=first[i-1];
+  for(let i=first.length-2;i>=0;i--) if(first[i]==null) first[i]=first[i+1];
+  a._turnSeq=first;
+  return a._turnSeq;
+}
+
+// 把指定 seq 的段表行滚动到可视区中央并短暂高亮；只滚动段表自己的容器，不动整页（占用图保持可见）。
+function locateSegment(seq){
+  if(seq==null) return;
+  let row=document.querySelector('tr.seg[data-seq="'+seq+'"]');
+  if(!row && STATE.tableFilter!=='all'){ STATE.tableFilter='all'; render(); row=document.querySelector('tr.seg[data-seq="'+seq+'"]'); }
+  if(!row) return;
+  const scroller=row.closest('.segscroll');
+  if(scroller){
+    const sRect=scroller.getBoundingClientRect(), rRect=row.getBoundingClientRect();
+    scroller.scrollTop += (rRect.top-sRect.top)-(scroller.clientHeight-rRect.height)/2;
+  }
+  row.classList.remove('seg-hit'); void row.offsetWidth; row.classList.add('seg-hit');
+  setTimeout(()=>row.classList.remove('seg-hit'),1600);
+}
+
+// 绘制占用图（读取 STATE.occView 决定可见的轮次窗口）。
+function paintOccupancy(holder){
+  holder.innerHTML='';
+  const turns=STATE.audit.turns;
+  const W=900,H=180,pad={l:48,r:12,t:14,b:24};
+  const s=svg('svg',{viewBox:`0 0 ${W} ${H}`});
+  if(!turns.length){ const t=svg('text',{x:W/2,y:H/2,'text-anchor':'middle',class:'axlbl'}); t.textContent='无轮次数据'; s.appendChild(t); holder.appendChild(s); return; }
+  const n=turns.length;
+  const vw=STATE.occView||{i0:0,i1:n-1};
+  let i0=Math.max(0,Math.min(vw.i0,n-1)), i1=Math.max(i0,Math.min(vw.i1,n-1));
+  if(n===1){ i0=0; i1=0; }
+  STATE.occView={i0,i1};
+  const vis=turns.slice(i0,i1+1), colors=turnTypeColors();
+  const maxY=Math.max(...vis.map(t=>t.context_total),1);
+  const span=Math.max(1,i1-i0);
+  const x=gi=>pad.l+((i1===i0)?0:(gi-i0)*(W-pad.l-pad.r)/span);
+  const y=val=>H-pad.b-(val/maxY)*(H-pad.t-pad.b);
+  // gridlines（纵轴刻度按 maxY 选定统一单位，自适应 k / M）
+  const yfmt=axisFmt(maxY);
+  for(let g=0;g<=4;g++){ const yy=pad.t+g*(H-pad.t-pad.b)/4; s.appendChild(svg('line',{x1:pad.l,x2:W-pad.r,y1:yy,y2:yy,class:'gl'}));
+    const t=svg('text',{x:6,y:yy+3,class:'axlbl'}); t.textContent=yfmt(maxY*(1-g/4)); s.appendChild(t); }
+  // total area
+  let area=`M ${x(i0)} ${y(vis[0].context_total)}`;
+  vis.forEach((t,j)=>area+=` L ${x(i0+j)} ${y(t.context_total)}`);
+  area+=` L ${x(i1)} ${H-pad.b} L ${x(i0)} ${H-pad.b} Z`;
+  s.appendChild(svg('path',{d:area,fill:cssvar('--tool_call')+'22'}));
+  // cache-read area (stable prefix)
+  let care=`M ${x(i0)} ${y(vis[0].cache_read||0)}`;
+  vis.forEach((t,j)=>care+=` L ${x(i0+j)} ${y(t.cache_read||0)}`);
+  care+=` L ${x(i1)} ${H-pad.b} L ${x(i0)} ${H-pad.b} Z`;
+  s.appendChild(svg('path',{d:care,fill:cssvar('--result_local')+'22'}));
+  // total line (中性细线，让彩色点突出)
+  let line=`M ${x(i0)} ${y(vis[0].context_total)}`;
+  vis.forEach((t,j)=>line+=` L ${x(i0+j)} ${y(t.context_total)}`);
+  s.appendChild(svg('path',{d:line,fill:'none',stroke:cssvar('--dim'),'stroke-width':1.2,'stroke-opacity':'0.55'}));
+  // per-turn dots, colored by content type
+  const dotR= span>160?1.7: span>70?2.3: span>25?3.2:4.2;
+  vis.forEach((t,j)=>{ const gi=i0+j, c=colors[gi]||cssvar('--tool_call');
+    const cir=svg('circle',{cx:x(gi),cy:y(t.context_total),r:dotR,fill:c});
+    const tip=svg('title'); tip.textContent='第 '+(gi+1)+' 轮 · '+fmt(t.context_total)+' token'; cir.appendChild(tip);
+    s.appendChild(cir); });
+  // compaction markers within window
+  STATE.audit.events.filter(e=>e.source_type==='compaction_summary').forEach(c=>{
+    let idx=turns.filter(t=>t.ts && c.ts && t.ts<=c.ts).length-1; if(idx<0)idx=0;
+    if(idx<i0||idx>i1) return;
+    const xx=x(idx);
+    s.appendChild(svg('line',{x1:xx,x2:xx,y1:pad.t,y2:H-pad.b,stroke:cssvar('--compaction'),'stroke-width':1,'stroke-dasharray':'3 3'}));
+    const t=svg('text',{x:xx+3,y:pad.t+9,class:'axlbl',fill:cssvar('--compaction')}); t.textContent='压缩'; s.appendChild(t);
+  });
+  const xl=svg('text',{x:pad.l,y:H-6,class:'axlbl'}); xl.textContent='第 '+(i0+1)+' 轮'; s.appendChild(xl);
+  const xr=svg('text',{x:W-pad.r,y:H-6,class:'axlbl','text-anchor':'end'}); xr.textContent='第 '+(i1+1)+' 轮'; s.appendChild(xr);
+  if(i0>0||i1<n-1){ const zt=svg('text',{x:W/2,y:H-6,class:'axlbl','text-anchor':'middle',fill:cssvar('--accent')}); zt.textContent='第 '+(i0+1)+'–'+(i1+1)+' 轮 / 共 '+n+'（双击复位）'; s.appendChild(zt); }
+  holder.appendChild(s);
+}
+
+// 给占用图容器挂一次交互：滚轮缩放、拖拽平移、双击复位。
+function bindOccupancy(holder){
+  if(holder.dataset.bound) return; holder.dataset.bound='1';
+  const W=900,padL=48,padR=12;
+  const n=()=>STATE.audit.turns.length;
+  const frac=cx=>{ const r=holder.getBoundingClientRect(); const fx=(cx-r.left)/r.width, plotL=padL/W, plotR=(W-padR)/W; return Math.max(0,Math.min(1,(fx-plotL)/(plotR-plotL))); };
+  holder.addEventListener('wheel',ev=>{
+    if(n()<=2) return; ev.preventDefault();
+    const vw=STATE.occView||{i0:0,i1:n()-1}, span=vw.i1-vw.i0;
+    const f=frac(ev.clientX), center=vw.i0+f*span;
+    let ns=Math.round(span*(ev.deltaY<0?0.8:1.25)); ns=Math.max(2,Math.min(n()-1,ns));
+    let i0=Math.round(center-f*ns), i1=i0+ns;
+    if(i0<0){i0=0;i1=ns;} if(i1>n()-1){i1=n()-1;i0=i1-ns;} i0=Math.max(0,i0);
+    STATE.occView={i0,i1}; paintOccupancy(holder);
+  },{passive:false});
+  let drag=null, downX=null, moved=false;
+  holder.addEventListener('pointerdown',ev=>{ downX=ev.clientX; moved=false; if(n()<=2) return; const vw=STATE.occView||{i0:0,i1:n()-1}; drag={x:ev.clientX,i0:vw.i0,i1:vw.i1}; try{holder.setPointerCapture(ev.pointerId);}catch(_){} holder.style.cursor='grabbing'; });
+  holder.addEventListener('pointermove',ev=>{ if(downX!=null && Math.abs(ev.clientX-downX)>4) moved=true; if(!drag) return; const r=holder.getBoundingClientRect(), plotW=r.width*((W-padL-padR)/W), span=drag.i1-drag.i0; let shift=Math.round(-((ev.clientX-drag.x)/plotW)*span); let i0=drag.i0+shift,i1=drag.i1+shift; if(i0<0){i0=0;i1=span;} if(i1>n()-1){i1=n()-1;i0=i1-span;} STATE.occView={i0:Math.max(0,i0),i1}; paintOccupancy(holder); });
+  const end=ev=>{ if(!drag) return; drag=null; holder.style.cursor='grab'; try{holder.releasePointerCapture(ev.pointerId);}catch(_){} };
+  holder.addEventListener('pointerup',end); holder.addEventListener('pointercancel',end);
+  // 单击（非拖拽、非双击）→ 取最近的轮次，定位到下方对应的上下文段
+  holder.addEventListener('click',ev=>{ if(moved){ moved=false; return; } if(ev.detail>1) return; const seqArr=turnSeqIndex(); const vw=STATE.occView||{i0:0,i1:n()-1}; const span=Math.max(0,vw.i1-vw.i0); const gi=span?vw.i0+Math.round(frac(ev.clientX)*span):vw.i0; locateSegment(seqArr[gi]); });
+  holder.addEventListener('dblclick',ev=>{ ev.preventDefault(); STATE.occView={i0:0,i1:n()-1}; paintOccupancy(holder); });
+}
+
+/* ---------------- COMPOSITION (结果图) ---------------- */
+function renderComposition(v){
+  const st=STATE.audit.stats;
+  const grid=el('div','grid2');
+  // donut + legend
+  const c1=el('div','card');
+  c1.appendChild(el('h3',null,'按来源的 token 占比'));
+  c1.appendChild(el('div','cap','对话侧 token 的估算占比。颜色＝来源。'));
+  const entries=Object.entries(st.by_source).sort((a,b)=>b[1]-a[1]);
+  const total=entries.reduce((s,[,n])=>s+n,0)||1;
+  c1.appendChild(donut(entries,total));
+  const leg=el('div','legend');
+  entries.forEach(([k,n])=>{
+    const lg=el('div','lg'); const sw=el('span','sw'); sw.style.background=col(k); lg.appendChild(sw);
+    lg.appendChild(el('span',null,LABELS[k]||k));
+    lg.appendChild(el('span','n',fmt(n)+'  ·  '+(100*n/total).toFixed(0)+'%'));
+    leg.appendChild(lg);
+  });
+  c1.appendChild(leg); grid.appendChild(c1);
+  // trust split
+  const c2=el('div','card');
+  c2.appendChild(el('h3',null,'信任画像'));
+  c2.appendChild(el('div','cap','上下文内容按信任级别的来源分布。不可信＝web/MCP 结果——即注入面。'));
+  const trust={};
+  STATE.audit.events.forEach(e=>{ trust[e.trust]=(trust[e.trust]||0)+e.tokens; });
+  const tcol={trusted:'--user',local:'--result_local',untrusted:'--result_untrusted',model:'--assistant',system:'--system_prompt',definition:'--tool_schema',unknown:'--faint'};
+  const tEntries=Object.entries(trust).sort((a,b)=>b[1]-a[1]);
+  const tTot=tEntries.reduce((s,[,n])=>s+n,0)||1;
+  tEntries.forEach(([k,n])=>{
+    const row=el('div'); row.style.margin='10px 0';
+    const head=el('div'); head.style.cssText='display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px';
+    head.appendChild(el('span','mono',trustLab(k)));
+    head.appendChild(el('span','mono',fmt(n)+' · '+(100*n/tTot).toFixed(0)+'%'));
+    if(k==='untrusted'){head.style.color=cssvar('--alert');}
+    row.appendChild(head);
+    const bar=el('div'); bar.style.cssText='height:9px;border-radius:5px;background:#222838;overflow:hidden';
+    const fill=el('div'); fill.style.cssText='height:100%;width:'+(100*n/tTot)+'%;background:'+cssvar(tcol[k]||'--faint');
+    bar.appendChild(fill); row.appendChild(bar); c2.appendChild(row);
+  });
+  if(st.untrusted_tokens>0){
+    const w=el('div'); w.style.cssText='margin-top:14px;padding:9px 12px;border-radius:7px;background:#231413;border:1px solid #5e2a24;font-size:12px;color:#f0a89e';
+    w.textContent='⚠ 有 '+fmt(st.untrusted_tokens)+' token 的不可信内容停留在上下文里。请到表格视图 → 筛选「不可信」逐段审计。';
+    c2.appendChild(w);
+  }
+  grid.appendChild(c2); v.appendChild(grid);
+  // growth bars per turn
+  const c3=el('div','card');
+  c3.appendChild(el('h3',null,'上下文增长与缓存复用'));
+  c3.appendChild(el('div','cap','每轮：总上下文（外条）与复用的缓存前缀（内条）。差距越拉越大＝每轮都在重发新 token。'));
+  c3.appendChild(growthBars()); v.appendChild(c3);
+}
+
+function donut(entries,total){
+  const W=240,H=200,cx=120,cy=100,r=78,rin=46;
+  const s=svg('svg',{viewBox:`0 0 ${W} ${H}`});
+  let ang=-Math.PI/2;
+  entries.forEach(([k,n])=>{
+    const frac=n/total, a2=ang+frac*2*Math.PI;
+    const x1=cx+r*Math.cos(ang), y1=cy+r*Math.sin(ang), x2=cx+r*Math.cos(a2), y2=cy+r*Math.sin(a2);
+    const xi1=cx+rin*Math.cos(a2), yi1=cy+rin*Math.sin(a2), xi2=cx+rin*Math.cos(ang), yi2=cy+rin*Math.sin(ang);
+    const large=frac>0.5?1:0;
+    const d=`M ${x1} ${y1} A ${r} ${r} 0 ${large} 1 ${x2} ${y2} L ${xi1} ${yi1} A ${rin} ${rin} 0 ${large} 0 ${xi2} ${yi2} Z`;
+    s.appendChild(svg('path',{d,fill:col(k),stroke:cssvar('--panel'),'stroke-width':1.5}));
+    ang=a2;
+  });
+  const t1=svg('text',{x:cx,y:cy-2,'text-anchor':'middle',fill:cssvar('--ink'),'font-family':cssvar('--mono'),'font-size':20,'font-weight':600}); t1.textContent=fmt(total); s.appendChild(t1);
+  const t2=svg('text',{x:cx,y:cy+14,'text-anchor':'middle',class:'axlbl'}); t2.textContent='估算 token'; s.appendChild(t2);
+  return s;
+}
+
+function growthBars(){
+  const turns=STATE.audit.turns;
+  const W=900,H=200,pad={l:40,r:10,t:12,b:26};
+  const s=svg('svg',{viewBox:`0 0 ${W} ${H}`});
+  if(!turns.length){return s;}
+  const maxY=Math.max(...turns.map(t=>t.context_total),1);
+  const bw=(W-pad.l-pad.r)/turns.length;
+  const y=val=>H-pad.b-(val/maxY)*(H-pad.t-pad.b);
+  for(let g=0;g<=3;g++){const yy=pad.t+g*(H-pad.t-pad.b)/3; s.appendChild(svg('line',{x1:pad.l,x2:W-pad.r,y1:yy,y2:yy,class:'gl'}));
+    const t=svg('text',{x:4,y:yy+3,class:'axlbl'});t.textContent=fmt(Math.round(maxY*(1-g/3)));s.appendChild(t);}
+  turns.forEach((t,i)=>{
+    const x=pad.l+i*bw+bw*0.18, w=bw*0.64;
+    s.appendChild(svg('rect',{x,y:y(t.context_total),width:w,height:(H-pad.b)-y(t.context_total),fill:cssvar('--tool_call')+'55',rx:2}));
+    const cr=t.cache_read||0;
+    s.appendChild(svg('rect',{x,y:y(cr),width:w,height:(H-pad.b)-y(cr),fill:cssvar('--result_local'),rx:2}));
+  });
+  const a=svg('text',{x:pad.l,y:H-8,class:'axlbl'});a.textContent='第 1 轮';s.appendChild(a);
+  const b=svg('text',{x:W-pad.r,y:H-8,class:'axlbl','text-anchor':'end'});b.textContent='第 '+turns.length+' 轮';s.appendChild(b);
+  return s;
+}
+
+/* ---------------- GRAPH (关系图) ---------------- */
+function renderGraph(v){
+  const card=el('div','card');
+  card.appendChild(el('h3',null,'溯源关系图'));
+  card.appendChild(el('div','cap','谁触及了谁：prompt 发起工具调用，调用返回结果，调用指向文件 / URL / MCP。红色＝不可信来源。'));
+  const hint=el('div','ghint'); hint.textContent='列从左到右：prompt · 助手轮次 · 工具调用 · 结果 · 外部目标。';
+  card.appendChild(hint);
+  card.appendChild(graphSVG()); v.appendChild(card);
+}
+
+function graphSVG(){
+  const {nodes,edges}=STATE.audit.graph;
+  const RANK={user_prompt:0,assistant:1,tool_schema:2,tool_call:3,tool_result:4,file:5,url:5,search:5,mcp:5,command:5};
+  const cols={};
+  nodes.forEach(n=>{const r=RANK[n.type]??4;(cols[r]=cols[r]||[]).push(n);});
+  const colKeys=Object.keys(cols).map(Number).sort((a,b)=>a-b);
+  const colW=190, rowH=34, padT=34, padL=10;
+  const pos={};
+  let maxRows=0;
+  colKeys.forEach((r,ci)=>{ cols[r].forEach((n,ri)=>{ pos[n.id]={x:padL+ci*colW,y:padT+ri*rowH}; }); maxRows=Math.max(maxRows,cols[r].length); });
+  const W=padL+colKeys.length*colW, H=padT+maxRows*rowH+10;
+  const s=svg('svg',{id:'graph',viewBox:`0 0 ${W} ${H}`}); s.style.minWidth=W+'px';
+  const COLLBL={0:'prompt',1:'轮次',2:'工具定义',3:'工具调用',4:'结果',5:'目标'};
+  colKeys.forEach((r,ci)=>{const t=svg('text',{x:padL+ci*colW,y:18,class:'gcol-label'});t.textContent=COLLBL[r]||'';s.appendChild(t);});
+  // edges
+  edges.forEach(e=>{
+    const a=pos[e.from],b=pos[e.to]; if(!a||!b)return;
+    const x1=a.x+150,y1=a.y+11,x2=b.x,y2=b.y+11;
+    const mx=(x1+x2)/2;
+    s.appendChild(svg('path',{d:`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`,fill:'none',stroke:cssvar('--line'),'stroke-width':1.2}));
+  });
+  // nodes
+  const trustColor=n=>{ if(n.trust==='untrusted')return cssvar('--result_untrusted'); if(n.source_type)return col(n.source_type);
+    return {file:cssvar('--result_local'),url:cssvar('--result_untrusted'),search:cssvar('--result_untrusted'),mcp:cssvar('--result_untrusted'),command:cssvar('--system'),assistant:cssvar('--assistant')}[n.type]||cssvar('--faint'); };
+  nodes.forEach(n=>{
+    const p=pos[n.id]; const g=svg('g',{class:'node'});
+    const c=trustColor(n);
+    g.appendChild(svg('rect',{x:p.x,y:p.y,width:150,height:22,rx:6,fill:c+'1f',stroke:c,'stroke-width':n.trust==='untrusted'?1.6:1}));
+    let label=n.label||n.type; if(n.type==='file')label=label.split('/').pop();
+    if(label.length>22)label=label.slice(0,21)+'…';
+    const t=svg('text',{x:p.x+8,y:p.y+15,class:'gnode-label',fill:cssvar('--ink')}); t.textContent=label;
+    const tt=svg('title'); tt.textContent=(n.label||'')+(n.trust?(' · '+n.trust):''); g.appendChild(tt);
+    g.appendChild(t); s.appendChild(g);
+  });
+  const scroller=el('div'); scroller.style.cssText='overflow-x:auto'; scroller.appendChild(s);
+  return scroller;
+}
+
+/* ---------------- TABLE (表格) ---------------- */
+// 右侧抽屉：只创建一次，缓存在 STATE._drawer
+function ensureDrawer(){
+  if(STATE._drawer) return STATE._drawer;
+  const mask=el('div','drawer-mask');
+  const dr=el('div','drawer');
+  const dh=el('div','dh');
+  const title=el('h3',null,'上下文段');
+  const close=el('button','dclose','×'); close.title='关闭 (Esc)';
+  dh.appendChild(title); dh.appendChild(close);
+  const meta=el('div','dmeta');
+  const body=el('div','dbody');
+  dr.appendChild(dh); dr.appendChild(meta); dr.appendChild(body);
+  document.body.appendChild(mask); document.body.appendChild(dr);
+  const hide=()=>{ mask.classList.remove('open'); dr.classList.remove('open'); };
+  mask.onclick=hide; close.onclick=hide;
+  document.addEventListener('keydown',ev=>{ if(ev.key==='Escape') hide(); });
+  STATE._drawer={mask,dr,title,meta,body,hide};
+  return STATE._drawer;
+}
+// 点段表行 → 右侧滑出抽屉，按需 fetch /api/segment 渲染该段完整内容
+async function openSegment(e){
+  if(!STATE.current) return;
+  const d=ensureDrawer();
+  d.title.textContent='#'+e.seq+' · '+(e.label||'上下文段');
+  d.meta.innerHTML='';
+  d.body.innerHTML=''; d.body.appendChild(el('div','dfoot','加载中…'));
+  d.mask.classList.add('open'); d.dr.classList.add('open');
+  let j;
+  try{
+    const r=await fetch('/api/segment?id='+encodeURIComponent(STATE.current)
+      +'&source='+encodeURIComponent(STATE.currentSource||'transcript')
+      +'&seq='+encodeURIComponent(e.seq));
+    j=await r.json();
+  }catch(err){ d.body.innerHTML=''; d.body.appendChild(el('div','dfoot','加载失败：'+err)); return; }
+  if(!j || j.error){ d.body.innerHTML=''; d.body.appendChild(el('div','dfoot',(j&&j.error)||'无数据')); return; }
+  const s=j.segment, full=s._full||s.preview||'';
+  // 元信息 chips（复用前端既有映射）
+  d.meta.innerHTML='';
+  const tchip=el('span','chip',LABELS[s.source_type]||s.source_type);
+  tchip.style.cssText='color:'+col(s.source_type)+';background:'+col(s.source_type)+'22';
+  d.meta.appendChild(tchip);
+  if(s.tool_name) d.meta.appendChild(el('span','chip',s.tool_name));
+  const trc=el('span','chip','信任·'+trustLab(s.trust));
+  if(s.trust==='untrusted') trc.style.cssText='background:#3a1c19;color:#f0a89e';
+  d.meta.appendChild(trc);
+  d.meta.appendChild(el('span','chip','~'+fmt(s.tokens||0)+' token'));
+  (s.flags||[]).forEach(f=>d.meta.appendChild(el('span','flag '+f,flagLab(f))));
+  // 正文（textContent，安全展示不可信内容）
+  d.body.innerHTML='';
+  const pre=el('pre'); pre.textContent=full||'(无内容)'; d.body.appendChild(pre);
+  d.body.appendChild(el('div','dfoot','共 '+full.length+' 字符'));
+}
+function renderTable(v){
+  const card=el('div','card segcard');
+  card.appendChild(el('h3',null,'上下文段'));
+  card.appendChild(el('div','cap','每一段上下文及其来源与标记。点击表头排序；用筛选隔离不可信或被标记的内容。'));
+  const filt=el('div','filters');
+  [['all','全部'],['untrusted','不可信'],['flagged','已标记'],['tool_result_local','本地结果'],['tool_call','工具调用']].forEach(([k,lab])=>{
+    const b=el('button','fbtn'+(STATE.tableFilter===k?' on':''),lab); b.onclick=()=>{STATE.tableFilter=k;render();}; filt.appendChild(b);
+  });
+  card.appendChild(filt);
+  let rows=STATE.audit.events.slice();
+  if(STATE.tableFilter==='untrusted') rows=rows.filter(e=>e.trust==='untrusted');
+  else if(STATE.tableFilter==='flagged') rows=rows.filter(e=>e.flags.length);
+  else if(STATE.tableFilter!=='all') rows=rows.filter(e=>e.source_type===STATE.tableFilter);
+  const {k,dir}=STATE.tableSort;
+  rows.sort((a,b)=>{let av=a[k],bv=b[k]; if(typeof av==='string')return dir*av.localeCompare(bv); return dir*((av||0)-(bv||0));});
+  const tbl=el('table');
+  const thead=el('thead'); const htr=el('tr');
+  [['seq','#'],['ts','时间'],['source_type','类型'],['tool_name','工具'],['trust','信任'],['tokens','估算 tok'],['flags','标记'],['preview','预览']].forEach(([key,lab])=>{
+    const th=el('th',null,lab); th.onclick=()=>{STATE.tableSort={k:key,dir:STATE.tableSort.k===key?-STATE.tableSort.dir:1};render();}; htr.appendChild(th);
+  });
+  thead.appendChild(htr); tbl.appendChild(thead);
+  const tb=el('tbody');
+  rows.forEach(e=>{
+    const tr=el('tr', 'seg'+(e.trust==='untrusted'?' untrusted':''));
+    tr.dataset.seq=e.seq;
+    tr.appendChild(el('td',null,'#'+e.seq));
+    const tdt=el('td','mono',hhmm(e.ts)); tdt.style.color=cssvar('--dim'); tr.appendChild(tdt);
+    const tt=el('td'); const chip=el('span','chip',LABELS[e.source_type]||e.source_type); chip.style.cssText='color:'+col(e.source_type)+';background:'+col(e.source_type)+'22'; tt.appendChild(chip); tr.appendChild(tt);
+    tr.appendChild(el('td','mono',e.tool_name||'—'));
+    const tru=el('td','mono',trustLab(e.trust)); if(e.trust==='untrusted')tru.style.color=cssvar('--alert'); tr.appendChild(tru);
+    tr.appendChild(el('td','num',fmt(e.tokens)));
+    const tf=el('td'); e.flags.forEach(f=>{const x=el('span','flag '+f,flagLab(f));x.style.marginRight='3px';tf.appendChild(x);}); if(!e.flags.length)tf.appendChild(el('span','mono','—')); tr.appendChild(tf);
+    const tp=el('td'); const pv=el('div','tprev',e.preview||''); pv.title='点击在右侧抽屉查看完整内容'; tp.appendChild(pv); tr.appendChild(tp);
+    tr.onclick=()=>openSegment(e);
+    tb.appendChild(tr);
+  });
+  tbl.appendChild(tb);
+  // 表格放进独立滚动容器；列头 thead 用 sticky 固定（见 CSS）
+  const scroll=el('div','segscroll'); scroll.appendChild(tbl); card.appendChild(scroll);
+  if(!rows.length) card.appendChild(el('div','cap','没有符合该筛选的上下文段。'));
+  v.appendChild(card);
+}
+
+/* ---------------- HOOKS (溯源 provenance) ---------------- */
+function renderHooks(v){
+  const a=STATE.audit, prov=a.provenance||[], ps=a.prov_stats||{};
+  if(!prov.length){
+    const c=el('div','card');
+    c.appendChild(el('h3',null,'该会话没有钩子日志'));
+    const cap=el('div','cap');
+    if(a.session.source==='proxy'){
+      cap.innerHTML='钩子日志以 Claude Code 会话 id 为键，配对的是 <b>对话记录(transcript)</b> 会话，而非代理捕获。打开对应的 transcript 会话即可查看其溯源。';
+    } else {
+      cap.innerHTML='钩子记录上下文变化的 <b>何时与为何</b>——指令(CLAUDE.md)加载、斜杠命令展开、工具触发、压缩触发——这些 transcript 和负载都看不到。';
+    }
+    c.appendChild(cap);
+    const steps=el('div'); steps.style.cssText='font-family:var(--mono);font-size:12px;color:var(--dim);line-height:1.9;margin-top:6px';
+    steps.innerHTML='启用：<br>1 &nbsp;python3 hooks/install_hooks.py --write<br>2 &nbsp;照常使用 Claude Code（钩子会记录每个事件）<br>3 &nbsp;python3 server.py --hooks-dir hooks-log';
+    c.appendChild(steps); v.appendChild(c); return;
+  }
+  // summary
+  const sum=el('div','card');
+  sum.appendChild(el('h3',null,'溯源事件'));
+  sum.appendChild(el('div','cap','来自 Claude Code 生命周期钩子：每次上下文变化的触发与时机。指令加载和斜杠命令展开只在这里看得到——transcript 里没有踪迹。'));
+  const row=el('div','stats'); row.style.marginBottom='4px';
+  const mk=(v2,l)=>{const d=el('div','stat');d.appendChild(el('div','v',String(v2)));d.appendChild(el('div','l',l));return d;};
+  row.appendChild(mk(ps.prompts||0,'prompt 数'));
+  row.appendChild(mk(ps.instruction_loads||0,'指令加载'));
+  row.appendChild(mk(ps.expansions||0,'斜杠展开'));
+  row.appendChild(mk((ps.compactions_manual||0)+'/'+(ps.compactions_auto||0),'压缩 手动/自动'));
+  row.appendChild(mk((ps.tool_pre||0),'工具调用'));
+  sum.appendChild(row); v.appendChild(sum);
+  // stream
+  const card=el('div','card');
+  card.appendChild(el('h3',null,'事件流（钩子）'));
+  card.appendChild(el('div','cap','按时间顺序。点击某行展开详情。'));
+  const stream=el('div','ev');
+  prov.forEach(e=>{
+    const wrap=el('div'); wrap.style.position='relative';
+    const untrusted=e.trust==='untrusted';
+    const r=el('div','erow'+(untrusted?' untrusted':''));
+    const rail=el('span'); rail.style.cssText='position:absolute;left:0;top:0;bottom:0;width:2px;background:'+col(e.category);
+    wrap.appendChild(rail);
+    r.appendChild(el('span','etime',hhmm(e.ts)));
+    const chip=el('span','chip',LABELS[e.category]||e.event);
+    chip.style.cssText='color:'+col(e.category)+';background:'+col(e.category)+'22';
+    r.appendChild(chip);
+    r.appendChild(el('span','elabel',e.label));
+    if(untrusted) r.appendChild(el('span','flag untrusted','不可信'));
+    const prev=el('div','preview',e.detail||'(无详情)');
+    r.onclick=()=>prev.classList.toggle('show');
+    wrap.appendChild(r); wrap.appendChild(prev); stream.appendChild(wrap);
+  });
+  card.appendChild(stream); v.appendChild(card);
+}
+
+loadSessions();
+</script>
+</body>
+</html>
