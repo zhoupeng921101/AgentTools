@@ -1,7 +1,8 @@
 {
   "permissions": {
     "allow": [
-      "Bash(python -c ' *)"
+      "Bash(python -c ' *)",
+      "Bash(cd /e/AgentTools/分析上下文/ccaudit && grep -nE \"add_argument|--port|run\\\\\\(|HTTPServer|app\\\\.|PORT|default=\" server.py | head -30)"
     ]
   }
 }

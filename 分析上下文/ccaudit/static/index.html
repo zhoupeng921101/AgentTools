@@ -9,10 +9,19 @@
     --bg:#0e1016; --panel:#161922; --panel2:#1b1f2b; --line:#262c3b;
     --ink:#c9d1e0; --dim:#7b859b; --faint:#4d566b; --accent:#6ea8fe;
     /* source-coded hues: color == provenance */
-    --user:#e0a458; --assistant:#46c8b0; --thinking:#9a7fd1; --tool_call:#5b9bd5;
-    --result_local:#5fb47f; --result_untrusted:#e0655a; --compaction:#d9b54a;
-    --system:#7a8290; --alert:#e0655a; --unattributed:#d06bd0;
-    --system_prompt:#7e8cd6; --tool_schema:#bf8f5a; --injected:#d06bd0;
+    /* 语义配色：色相充分拉开，深色底上清晰可辨 */
+    --user:#e8904a;        /* 用户 — 暖橙：人 */
+    --assistant:#2bb9a6;   /* 助手 — 青绿：AI 本音 */
+    --thinking:#a884e0;    /* 思考 — 紫罗兰：内省 */
+    --tool_call:#4f96e6;   /* 工具调用 — 蓝：动作/调用 */
+    --result_local:#6cc05c;   /* 结果·本地 — 绿：可信本地数据 */
+    --result_untrusted:#e85c54; /* 结果·不可信 — 红：注入面/警示 */
+    --compaction:#e3c84a;  /* 压缩摘要 — 金黄：检查点 */
+    --system:#8893a8;      /* 系统 — 石板灰：中性基础设施 */
+    --alert:#e85c54; --unattributed:#9a7fae; /* 未归属 — 灰紫 */
+    --system_prompt:#7e8cd6;  /* 系统提示 — 靛蓝 */
+    --tool_schema:#b58a5a;    /* 工具 schema — 古铜：工具元数据 */
+    --injected:#d96bc4;       /* 注入 — 品红：外部插入 */
     --mono:ui-monospace,"SF Mono","SFMono-Regular",Menlo,Consolas,monospace;
     --sans:system-ui,-apple-system,"Segoe UI",Inter,sans-serif;
   }
@@ -155,9 +164,10 @@
     overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   tr.seg{cursor:pointer}
   tr.seg:hover td{background:#1b2233}
-  /* 从占用图定位过来时短暂高亮该行 */
-  @keyframes segflash{0%{background:#33508a}60%{background:#26375a}100%{background:transparent}}
-  tr.seg-hit td{animation:segflash 1.6s ease-out}
+  /* 选中行：点击行或从占用图定位过来，持久高亮（带左侧强调条） */
+  tr.seg.sel td{background:#22325a}
+  tr.seg.sel:hover td{background:#26385f}
+  tr.seg.sel td:first-child{box-shadow:inset 3px 0 var(--accent)}
 
   /* 右侧详情抽屉 */
   .drawer-mask{position:fixed;inset:0;background:rgba(0,0,0,.45);opacity:0;
@@ -302,7 +312,7 @@ async function loadSessions(){
 }
 
 async function selectSession(id, source){
-  STATE.current=id; STATE.currentSource=source||'transcript'; STATE.occView=null;
+  STATE.current=id; STATE.currentSource=source||'transcript'; STATE.occView=null; STATE.selectedSeq=null;
   document.querySelectorAll('.scard').forEach(c=>c.classList.toggle('active',c.dataset.id===id && (c.dataset.source||'transcript')===STATE.currentSource));
   $('#view').innerHTML='<div class="empty"><span class="dim">正在读取并解析'+(STATE.currentSource==='proxy'?'捕获的负载':'对话记录')+'…</span></div>';
   const r=await fetch('/api/session?id='+encodeURIComponent(id)+'&source='+encodeURIComponent(STATE.currentSource)); const a=await r.json();
@@ -349,6 +359,14 @@ function render(){
   v.classList.toggle('tl', STATE.tab==='timeline');
   if(!STATE.audit) return;
   ({timeline:renderTimeline, composition:renderComposition, graph:renderGraph, hooks:renderHooks})[STATE.tab](v);
+}
+// 就地重渲染（过滤/排序等）：先改状态再 render，并恢复主视图与段表的滚动位置，避免跳回顶部。
+function renderKeepScroll(mut){
+  const v0=$('#view'), s0=document.querySelector('.segscroll');
+  const vt=v0?v0.scrollTop:0, st=s0?s0.scrollTop:0;
+  mut(); render();
+  const v1=$('#view'), s1=document.querySelector('.segscroll');
+  if(v1)v1.scrollTop=vt; if(s1)s1.scrollTop=st;
 }
 
 function coverageBanner(){
@@ -421,7 +439,30 @@ function turnSeqIndex(){
   return a._turnSeq;
 }
 
-// 把指定 seq 的段表行滚动到可视区中央并短暂高亮；只滚动段表自己的容器，不动整页（占用图保持可见）。
+// 当前 STATE.tableFilter 对应的事件命中谓词，与 renderTable 完全一致。
+function tableFilterPred(){
+  const f=STATE.tableFilter;
+  if(f==='untrusted') return e=>e.trust==='untrusted';
+  if(f==='flagged') return e=>e.flags.length;
+  return e=>e.source_type===f; // 具体 source_type（tool_result_local/tool_call 等）
+}
+// 返回「每个轮次窗口内是否含至少一个命中当前过滤的事件」的布尔数组。
+// 不缓存（结果随 STATE.tableFilter 变化），用与 turnTypeColors 相同的时间戳分桶逻辑。'all' 时全 true。
+function turnFilterHits(){
+  const a=STATE.audit, turns=a.turns;
+  if(STATE.tableFilter==='all') return turns.map(()=>true);
+  const tt=turns.map(t=>t.ts), hits=turns.map(()=>false), pred=tableFilterPred();
+  a.events.forEach(e=>{
+    if(e.source_type==='compaction_summary') return;
+    let idx=-1;
+    if(e.ts){ idx=tt.findIndex(ts=>ts && ts>=e.ts); if(idx<0) idx=turns.length-1; }
+    if(idx<0) return;
+    if(pred(e)) hits[idx]=true;
+  });
+  return hits;
+}
+
+// 把指定 seq 的段表行滚动到「第二行」位置（粘性表头下方留一行）并短暂高亮；只滚动段表自己的容器，不动整页（占用图保持可见）。
 function locateSegment(seq){
   if(seq==null) return;
   let row=document.querySelector('tr.seg[data-seq="'+seq+'"]');
@@ -430,10 +471,18 @@ function locateSegment(seq){
   const scroller=row.closest('.segscroll');
   if(scroller){
     const sRect=scroller.getBoundingClientRect(), rRect=row.getBoundingClientRect();
-    scroller.scrollTop += (rRect.top-sRect.top)-(scroller.clientHeight-rRect.height)/2;
+    const head=scroller.querySelector('thead'), headH=head?head.getBoundingClientRect().height:0;
+    // 目标：行顶落在「粘性表头 + 一行」处，使其成为可视区第二行（上面留一行作上下文）
+    scroller.scrollTop += (rRect.top-sRect.top)-headH-rRect.height;
   }
-  row.classList.remove('seg-hit'); void row.offsetWidth; row.classList.add('seg-hit');
-  setTimeout(()=>row.classList.remove('seg-hit'),1600);
+  selectSegment(seq);   // 持久选中该行（替代原来的短暂闪烁）
+}
+// 设置「选中行」：记录到 STATE 并就地切换 .sel 样式（不整页重渲染）。
+function selectSegment(seq){
+  STATE.selectedSeq=seq;
+  document.querySelectorAll('tr.seg.sel').forEach(r=>r.classList.remove('sel'));
+  const row=document.querySelector('tr.seg[data-seq="'+seq+'"]');
+  if(row) row.classList.add('sel');
 }
 
 // 绘制占用图（读取 STATE.occView 决定可见的轮次窗口）。
@@ -455,6 +504,8 @@ function paintOccupancy(holder){
   const y=val=>H-pad.b-(val/maxY)*(H-pad.t-pad.b);
   // gridlines（纵轴刻度按 maxY 选定统一单位，自适应 k / M）
   const yfmt=axisFmt(maxY);
+  // 横轴轮次编号按总轮数 n 选定统一单位，自适应 k / M
+  const xfmt=axisFmt(n);
   for(let g=0;g<=4;g++){ const yy=pad.t+g*(H-pad.t-pad.b)/4; s.appendChild(svg('line',{x1:pad.l,x2:W-pad.r,y1:yy,y2:yy,class:'gl'}));
     const t=svg('text',{x:6,y:yy+3,class:'axlbl'}); t.textContent=yfmt(maxY*(1-g/4)); s.appendChild(t); }
   // total area
@@ -471,11 +522,13 @@ function paintOccupancy(holder){
   let line=`M ${x(i0)} ${y(vis[0].context_total)}`;
   vis.forEach((t,j)=>line+=` L ${x(i0+j)} ${y(t.context_total)}`);
   s.appendChild(svg('path',{d:line,fill:'none',stroke:cssvar('--dim'),'stroke-width':1.2,'stroke-opacity':'0.55'}));
-  // per-turn dots, colored by content type
+  // per-turn dots, colored by content type；按当前过滤：命中实心、未命中空心圈
   const dotR= span>160?1.7: span>70?2.3: span>25?3.2:4.2;
-  vis.forEach((t,j)=>{ const gi=i0+j, c=colors[gi]||cssvar('--tool_call');
-    const cir=svg('circle',{cx:x(gi),cy:y(t.context_total),r:dotR,fill:c});
-    const tip=svg('title'); tip.textContent='第 '+(gi+1)+' 轮 · '+fmt(t.context_total)+' token'; cir.appendChild(tip);
+  const hits=turnFilterHits(), sw=Math.max(1,dotR*0.45);
+  vis.forEach((t,j)=>{ const gi=i0+j, c=colors[gi]||cssvar('--tool_call'), hit=hits[gi];
+    const cir=svg('circle',hit?{cx:x(gi),cy:y(t.context_total),r:dotR,fill:c}
+      :{cx:x(gi),cy:y(t.context_total),r:dotR,fill:'none',stroke:c,'stroke-width':sw});
+    const tip=svg('title'); tip.textContent='第 '+xfmt(gi+1)+' 轮 · '+fmt(t.context_total)+' token'+(hit?'':' · 不含该筛选内容'); cir.appendChild(tip);
     s.appendChild(cir); });
   // compaction markers within window
   STATE.audit.events.filter(e=>e.source_type==='compaction_summary').forEach(c=>{
@@ -485,9 +538,16 @@ function paintOccupancy(holder){
     s.appendChild(svg('line',{x1:xx,x2:xx,y1:pad.t,y2:H-pad.b,stroke:cssvar('--compaction'),'stroke-width':1,'stroke-dasharray':'3 3'}));
     const t=svg('text',{x:xx+3,y:pad.t+9,class:'axlbl',fill:cssvar('--compaction')}); t.textContent='压缩'; s.appendChild(t);
   });
-  const xl=svg('text',{x:pad.l,y:H-6,class:'axlbl'}); xl.textContent='第 '+(i0+1)+' 轮'; s.appendChild(xl);
-  const xr=svg('text',{x:W-pad.r,y:H-6,class:'axlbl','text-anchor':'end'}); xr.textContent='第 '+(i1+1)+' 轮'; s.appendChild(xr);
-  if(i0>0||i1<n-1){ const zt=svg('text',{x:W/2,y:H-6,class:'axlbl','text-anchor':'middle',fill:cssvar('--accent')}); zt.textContent='第 '+(i0+1)+'–'+(i1+1)+' 轮 / 共 '+n+'（双击复位）'; s.appendChild(zt); }
+  // 横轴刻度：最多 10 个等距刻度；可见轮数不足 10 时按实际数量逐轮显示
+  const vcount=i1-i0+1, xticks=Math.min(10,vcount), xseen=new Set();
+  for(let k=0;k<xticks;k++){
+    const gi=xticks<=1? i0 : i0+Math.round(k*(i1-i0)/(xticks-1));
+    if(xseen.has(gi)) continue; xseen.add(gi);
+    const xx=x(gi), isEnd= gi===i0||gi===i1, anchor= gi===i0?'start': gi===i1?'end':'middle';
+    s.appendChild(svg('line',{x1:xx,x2:xx,y1:H-pad.b,y2:H-pad.b+4,class:'axis'}));
+    const t=svg('text',{x:xx,y:H-6,class:'axlbl','text-anchor':anchor}); t.textContent= isEnd?(xfmt(gi+1)+' 轮'):xfmt(gi+1); s.appendChild(t);
+  }
+  if(i0>0||i1<n-1){ const zt=svg('text',{x:W/2,y:pad.t+9,class:'axlbl','text-anchor':'middle',fill:cssvar('--accent')}); zt.textContent='第 '+xfmt(i0+1)+'–'+xfmt(i1+1)+' 轮 / 共 '+xfmt(n)+'（双击复位）'; s.appendChild(zt); }
   holder.appendChild(s);
 }
 
@@ -506,14 +566,25 @@ function bindOccupancy(holder){
     if(i0<0){i0=0;i1=ns;} if(i1>n()-1){i1=n()-1;i0=i1-ns;} i0=Math.max(0,i0);
     STATE.occView={i0,i1}; paintOccupancy(holder);
   },{passive:false});
-  let drag=null, downX=null, moved=false;
-  holder.addEventListener('pointerdown',ev=>{ downX=ev.clientX; moved=false; if(n()<=2) return; const vw=STATE.occView||{i0:0,i1:n()-1}; drag={x:ev.clientX,i0:vw.i0,i1:vw.i1}; try{holder.setPointerCapture(ev.pointerId);}catch(_){} holder.style.cursor='grabbing'; });
-  holder.addEventListener('pointermove',ev=>{ if(downX!=null && Math.abs(ev.clientX-downX)>4) moved=true; if(!drag) return; const r=holder.getBoundingClientRect(), plotW=r.width*((W-padL-padR)/W), span=drag.i1-drag.i0; let shift=Math.round(-((ev.clientX-drag.x)/plotW)*span); let i0=drag.i0+shift,i1=drag.i1+shift; if(i0<0){i0=0;i1=span;} if(i1>n()-1){i1=n()-1;i0=i1-span;} STATE.occView={i0:Math.max(0,i0),i1}; paintOccupancy(holder); });
-  const end=ev=>{ if(!drag) return; drag=null; holder.style.cursor='grab'; try{holder.releasePointerCapture(ev.pointerId);}catch(_){} };
-  holder.addEventListener('pointerup',end); holder.addEventListener('pointercancel',end);
-  // 单击（非拖拽、非双击）→ 取最近的轮次，定位到下方对应的上下文段
-  holder.addEventListener('click',ev=>{ if(moved){ moved=false; return; } if(ev.detail>1) return; const seqArr=turnSeqIndex(); const vw=STATE.occView||{i0:0,i1:n()-1}; const span=Math.max(0,vw.i1-vw.i0); const gi=span?vw.i0+Math.round(frac(ev.clientX)*span):vw.i0; locateSegment(seqArr[gi]); });
-  holder.addEventListener('dblclick',ev=>{ ev.preventDefault(); STATE.occView={i0:0,i1:n()-1}; paintOccupancy(holder); });
+  // 交互全部基于 pointer 事件手动判定（拖拽/单击/双击），绕开 setPointerCapture 与原生 click/dblclick 的时序坑。
+  // moved 只在「按住拖动」时才置位（pointermove 里 drag 存在才判），避免悬停误伤单击。
+  let drag=null, moved=false, pendingTap=null, lastTapT=0;
+  holder.addEventListener('pointerdown',ev=>{ moved=false; if(n()<=2) return; const vw=STATE.occView||{i0:0,i1:n()-1}; drag={x:ev.clientX,i0:vw.i0,i1:vw.i1}; try{holder.setPointerCapture(ev.pointerId);}catch(_){} holder.style.cursor='grabbing'; });
+  holder.addEventListener('pointermove',ev=>{ if(!drag) return; if(Math.abs(ev.clientX-drag.x)>4) moved=true; const r=holder.getBoundingClientRect(), plotW=r.width*((W-padL-padR)/W), span=drag.i1-drag.i0; let shift=Math.round(-((ev.clientX-drag.x)/plotW)*span); let i0=drag.i0+shift,i1=drag.i1+shift; if(i0<0){i0=0;i1=span;} if(i1>n()-1){i1=n()-1;i0=i1-span;} STATE.occView={i0:Math.max(0,i0),i1}; paintOccupancy(holder); });
+  const release=ev=>{ if(drag){ drag=null; holder.style.cursor='grab'; try{holder.releasePointerCapture(ev.pointerId);}catch(_){} } };
+  holder.addEventListener('pointercancel',ev=>{ moved=false; release(ev); });
+  holder.addEventListener('pointerup',ev=>{
+    const wasDrag=moved; release(ev); moved=false;
+    if(wasDrag) return;                       // 拖拽平移结束，不当作点击
+    const cx=ev.clientX, now=Date.now();
+    if(now-lastTapT<300){                      // 双击 → 复位缩放
+      lastTapT=0; if(pendingTap){ clearTimeout(pendingTap); pendingTap=null; }
+      STATE.occView={i0:0,i1:n()-1}; paintOccupancy(holder);
+    } else {                                   // 单击 → 延后 300ms 执行定位（留给第二击取消的窗口）
+      lastTapT=now; if(pendingTap) clearTimeout(pendingTap);
+      pendingTap=setTimeout(()=>{ pendingTap=null; const seqArr=turnSeqIndex(); const vw=STATE.occView||{i0:0,i1:n()-1}; const span=Math.max(0,vw.i1-vw.i0); const gi=span?vw.i0+Math.round(frac(cx)*span):vw.i0; locateSegment(seqArr[gi]); },300);
+    }
+  });
 }
 
 /* ---------------- COMPOSITION (结果图) ---------------- */
@@ -602,8 +673,16 @@ function growthBars(){
     const cr=t.cache_read||0;
     s.appendChild(svg('rect',{x,y:y(cr),width:w,height:(H-pad.b)-y(cr),fill:cssvar('--result_local'),rx:2}));
   });
-  const a=svg('text',{x:pad.l,y:H-8,class:'axlbl'});a.textContent='第 1 轮';s.appendChild(a);
-  const b=svg('text',{x:W-pad.r,y:H-8,class:'axlbl','text-anchor':'end'});b.textContent='第 '+turns.length+' 轮';s.appendChild(b);
+  const xfmt=axisFmt(turns.length);
+  // 横轴刻度：最多 10 个等距刻度；轮数不足 10 时按实际数量逐轮显示
+  const N=turns.length, gxticks=Math.min(10,N), gseen=new Set();
+  for(let k=0;k<gxticks;k++){
+    const gi=gxticks<=1? 0 : Math.round(k*(N-1)/(gxticks-1));
+    if(gseen.has(gi)) continue; gseen.add(gi);
+    const xx=pad.l+gi*bw+bw/2, isEnd= gi===0||gi===N-1, anchor= gi===0?'start': gi===N-1?'end':'middle';
+    s.appendChild(svg('line',{x1:xx,x2:xx,y1:H-pad.b,y2:H-pad.b+4,class:'axis'}));
+    const t=svg('text',{x:xx,y:H-8,class:'axlbl','text-anchor':anchor});t.textContent= isEnd?(xfmt(gi+1)+' 轮'):xfmt(gi+1);s.appendChild(t);
+  }
   return s;
 }
 
@@ -713,8 +792,15 @@ function renderTable(v){
   card.appendChild(el('h3',null,'上下文段'));
   card.appendChild(el('div','cap','每一段上下文及其来源与标记。点击表头排序；用筛选隔离不可信或被标记的内容。'));
   const filt=el('div','filters');
-  [['all','全部'],['untrusted','不可信'],['flagged','已标记'],['tool_result_local','本地结果'],['tool_call','工具调用']].forEach(([k,lab])=>{
-    const b=el('button','fbtn'+(STATE.tableFilter===k?' on':''),lab); b.onclick=()=>{STATE.tableFilter=k;render();}; filt.appendChild(b);
+  // 类型按钮带语义色点（与表内 chip / 占用图点同色）；trust/flag 类不上色
+  [['all','全部',null],['user_prompt','用户','user_prompt'],['assistant_text','助手','assistant_text'],
+   ['thinking','思考','thinking'],['system_meta','系统','system_meta'],['tool_call','工具调用','tool_call'],
+   ['tool_result_local','本地结果','tool_result_local'],['untrusted','不可信',null],['flagged','已标记',null]
+  ].forEach(([k,lab,st])=>{
+    const b=el('button','fbtn'+(STATE.tableFilter===k?' on':''),'');
+    if(st){ const dot=el('span'); dot.style.cssText='display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:middle;background:'+col(st); b.appendChild(dot); }
+    b.appendChild(document.createTextNode(lab));
+    b.onclick=()=>renderKeepScroll(()=>{STATE.tableFilter=k;}); filt.appendChild(b);
   });
   card.appendChild(filt);
   let rows=STATE.audit.events.slice();
@@ -726,12 +812,12 @@ function renderTable(v){
   const tbl=el('table');
   const thead=el('thead'); const htr=el('tr');
   [['seq','#'],['ts','时间'],['source_type','类型'],['tool_name','工具'],['trust','信任'],['tokens','估算 tok'],['flags','标记'],['preview','预览']].forEach(([key,lab])=>{
-    const th=el('th',null,lab); th.onclick=()=>{STATE.tableSort={k:key,dir:STATE.tableSort.k===key?-STATE.tableSort.dir:1};render();}; htr.appendChild(th);
+    const th=el('th',null,lab); th.onclick=()=>renderKeepScroll(()=>{STATE.tableSort={k:key,dir:STATE.tableSort.k===key?-STATE.tableSort.dir:1};}); htr.appendChild(th);
   });
   thead.appendChild(htr); tbl.appendChild(thead);
   const tb=el('tbody');
   rows.forEach(e=>{
-    const tr=el('tr', 'seg'+(e.trust==='untrusted'?' untrusted':''));
+    const tr=el('tr', 'seg'+(e.trust==='untrusted'?' untrusted':'')+(e.seq===STATE.selectedSeq?' sel':''));
     tr.dataset.seq=e.seq;
     tr.appendChild(el('td',null,'#'+e.seq));
     const tdt=el('td','mono',hhmm(e.ts)); tdt.style.color=cssvar('--dim'); tr.appendChild(tdt);
@@ -741,7 +827,7 @@ function renderTable(v){
     tr.appendChild(el('td','num',fmt(e.tokens)));
     const tf=el('td'); e.flags.forEach(f=>{const x=el('span','flag '+f,flagLab(f));x.style.marginRight='3px';tf.appendChild(x);}); if(!e.flags.length)tf.appendChild(el('span','mono','—')); tr.appendChild(tf);
     const tp=el('td'); const pv=el('div','tprev',e.preview||''); pv.title='点击在右侧抽屉查看完整内容'; tp.appendChild(pv); tr.appendChild(tp);
-    tr.onclick=()=>openSegment(e);
+    tr.onclick=()=>{ selectSegment(e.seq); openSegment(e); };
     tb.appendChild(tr);
   });
   tbl.appendChild(tb);

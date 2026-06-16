@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "ccaudit-demo",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["ccaudit/server.py", "--demo"],
+      "port": 7842,
+      "autoPort": true
+    }
+  ]
+}

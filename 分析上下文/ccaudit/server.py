@@ -182,7 +182,7 @@ def main():
                     help="代理捕获目录的路径 (默认: 若存在则用 ./captures)")
     ap.add_argument("--hooks-dir", default=None,
                     help="钩子事件日志目录的路径 (默认: 若存在则用 ./hooks-log)")
-    ap.add_argument("--port", type=int, default=7842)
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", 7842)))
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--demo", action="store_true",
                     help="使用自带的 sample_projects + sample_captures + sample_hooks 样例")
